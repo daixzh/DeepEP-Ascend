@@ -18,7 +18,7 @@
 
 `redispatch_x` 继续控制融合共享专家时的原生重分发，默认开启。非融合时，即使显式传入 `redispatch_x=True`，也不会开启新增路径。启用 `fuse_shared_and_redispatch` 时应关闭 `source_replay` 和 `x_relay`。非共享融合的紧凑副本由 `source_replay` 负责，不需要也不能再设置 `compact_replica_weights=True`。
 
-BF16 训练要求 `api_protocol=16` 和 `balance_protocol=4`。启用表中任一优化或单独设置共享裁剪时，原生扩展还需提供 `bf16_training_options_protocol=1`。请在所有 rank 上安装同一版完整 wheel。在线规划直接读取 Home 权重，执行缓冲区只存放副本。显式启用源输入回放或共享融合的紧凑预载时，先完成准入再恢复副本。单机保持 `x_relay=False`。
+BF16 训练要求 `api_protocol=17` 和 `balance_protocol=4`。启用表中任一优化或单独设置共享裁剪时，原生扩展还需提供 `bf16_training_options_protocol=1`。请在所有 rank 上安装同一版完整 wheel。在线规划直接读取 Home 权重，执行缓冲区只存放副本。显式启用源输入回放或共享融合的紧凑预载时，先完成准入再恢复副本。单机保持 `x_relay=False`。
 
 ### 共享专家输入和裁剪
 
