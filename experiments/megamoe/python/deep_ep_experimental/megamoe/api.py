@@ -46,6 +46,7 @@ _EXPERT_STAGE_BITS = {
     "joint_publish": 8,
     "early_dw2": 16,
     "early_replica_dw1": 32,
+    "priority_dw1": 64,
 }
 
 

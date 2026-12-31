@@ -105,7 +105,7 @@ def _expert_stages(pipeline, stages):
     if any(not isinstance(name, str) or name not in api._EXPERT_STAGE_BITS for name in stages):
         raise ValueError(f"expert_backward_stages accepts only {', '.join(api._EXPERT_STAGE_BITS)}")
     if "dx" not in stages and any(api._EXPERT_STAGE_BITS[name] > 4 for name in stages):
-        raise ValueError("joint_publish, early_dw2 and early_replica_dw1 require dx in expert_backward_stages")
+        raise ValueError("additional overlap stages require dx in expert_backward_stages")
     if len(set(stages)) != len(stages):
         raise ValueError("duplicate expert_backward_stages entry")
     return tuple(stages)
@@ -234,8 +234,8 @@ class BalancedBF16Buffer(api.SymmBuffer):
 
     redispatch_x controls the existing fused shared-expert path only.
     expert_backward_pipeline defaults to swiglu, dw and dx. Pass an explicit
-    expert_backward_stages list to select stages. With dx, joint_publish,
-    early_dw2 and early_replica_dw1 are opt-in. Fused redispatch can independently
+    expert_backward_stages list to select stages. All additional overlap
+    stages are opt-in and require dx. Fused redispatch can independently
     preload compact_replica_weights. source_replay and x_relay are non-fused only.
     Set the same options on every rank when constructing the buffer.
 

@@ -31,7 +31,15 @@ def arguments(argv=None):
     parser.add_argument(
         "--expert-backward-stages",
         nargs="+",
-        choices=("swiglu", "dw", "dx", "joint_publish", "early_dw2", "early_replica_dw1"),
+        choices=(
+            "swiglu",
+            "dw",
+            "dx",
+            "joint_publish",
+            "early_dw2",
+            "early_replica_dw1",
+            "priority_dw1",
+        ),
     )
     parser.add_argument("--rank-planner", action="store_true", help="Run online MoonEP rank planning")
     parser.add_argument("--home", type=int, default=2)

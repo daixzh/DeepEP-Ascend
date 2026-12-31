@@ -152,7 +152,7 @@ def test_source_snapshot_and_replica_lifetime(monkeypatch, bits, fp32_weight_gra
 
     monkeypatch.setattr(torch.Tensor, "record_stream", lambda *args: None)
     replay, pipeline, relay = bool(bits & 1), bool(bits & 2), bool(bits & 4)
-    stages = ("swiglu", "dw", "dx", "joint_publish", "early_dw2", "early_replica_dw1") if pipeline and replay else None
+    stages = tuple(balancing.api._EXPERT_STAGE_BITS) if pipeline and replay else None
     options = balancing.api._TrainingOptions(replay, pipeline, relay, expert_backward_stages=stages)
     runtime = SimpleNamespace(ensure_alive=lambda: None, use_bf16_caller_stream=lambda: None)
     buffer = SimpleNamespace(
@@ -209,7 +209,7 @@ def test_source_snapshot_and_replica_lifetime(monkeypatch, bits, fp32_weight_gra
         assert args[-3] is mapping and args[-1] == owner.home_experts
         assert kwargs.get("source_replay", False) == replay
         assert kwargs["fp32_weight_grad"] is fp32_weight_grad
-        assert kwargs.get("expert_backward_mask", 7) == (63 if stages else 7)
+        assert kwargs.get("expert_backward_mask", 7) == (127 if stages else 7)
         assert kwargs.get("restore_replicas_in_kernel", False) == (not replay and not pipeline)
         assert torch.all(dispatch == (5 if replay else 6))
         assert torch.equal(u[:1], w1) and torch.equal(v[:1], w2)
@@ -293,14 +293,22 @@ def test_shared_pipeline_contract(monkeypatch, invalid):
         capture_options(monkeypatch, **{**settings, **invalid})
 
 
-@pytest.mark.parametrize("bit,stage", [(8, "joint_publish"), (16, "early_dw2"), (32, "early_replica_dw1")])
+@pytest.mark.parametrize(
+    "bit,stage",
+    [
+        (8, "joint_publish"),
+        (16, "early_dw2"),
+        (32, "early_replica_dw1"),
+        (64, "priority_dw1"),
+    ],
+)
 def test_overlap_stages_require_dx_and_a_matching_extension(monkeypatch, bit, stage):
     settings = dict(source_replay=True, expert_backward_pipeline=True)
     with pytest.raises(ValueError, match="require dx"):
-        capture_options(monkeypatch, stage_mask=63, expert_backward_stages=[stage], **settings)
+        capture_options(monkeypatch, stage_mask=127, expert_backward_stages=[stage], **settings)
     with pytest.raises(ValueError, match="Rebuild"):
-        capture_options(monkeypatch, expert_backward_stages=["dx", stage], **settings)
-    enabled = capture_options(monkeypatch, stage_mask=63, expert_backward_stages=["dx", stage], **settings)
+        capture_options(monkeypatch, stage_mask=7 if bit < 64 else 63, expert_backward_stages=["dx", stage], **settings)
+    enabled = capture_options(monkeypatch, stage_mask=127, expert_backward_stages=["dx", stage], **settings)
     baseline = capture_options(monkeypatch, **settings)
     assert enabled["signature"] != baseline["signature"]
     assert enabled["_training_options"].expert_backward_mask == 4 | bit
@@ -309,7 +317,8 @@ def test_overlap_stages_require_dx_and_a_matching_extension(monkeypatch, bit, st
 
 @pytest.mark.parametrize("replicas", [False, True])
 @pytest.mark.parametrize(
-    "compact,mask", [(c, m) for c in (False, True) for m in range(int(not c), 64) if m <= 7 or m & 4]
+    "compact,mask",
+    [(c, m) for c in (False, True) for m in (*range(int(not c), 64), 68, 127) if m <= 7 or m & 4],
 )
 def test_shared_replay_order_and_gradients(monkeypatch, compact, replicas, mask):
     """Use the public forward and real autograd with CPU stand-ins for the planner and kernels."""
@@ -476,7 +485,13 @@ def test_replay_runners_require_the_optimized_path(monkeypatch):
     assert arguments(shared).training == {"compact_replica_weights": True}
     selected = arguments(shared + ["--expert-backward-pipeline", "--expert-backward-stages", "swiglu", "dw"])
     assert selected.training["expert_backward_stages"] == ("swiglu", "dw")
-    overlap = ["dx", "joint_publish", "early_dw2", "early_replica_dw1"]
+    overlap = [
+        "dx",
+        "joint_publish",
+        "early_dw2",
+        "early_replica_dw1",
+        "priority_dw1",
+    ]
     flags = shared + ["--expert-backward-pipeline", "--expert-backward-stages"]
     candidate = arguments(flags + overlap + ["--weight-grad-dtype", "bf16"])
     assert candidate.training["expert_backward_stages"] == tuple(overlap)

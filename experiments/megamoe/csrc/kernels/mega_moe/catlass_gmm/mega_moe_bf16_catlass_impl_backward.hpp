@@ -971,7 +971,7 @@ template <class OutputT = bfloat16_t>
 __aicore__ inline void GMM1DW(BackwardGroupMatmulParam<ColumnMajor, RowMajor, 0, true, true, true, OutputT>& gmm1Params,
                               const AscendC::Shape<int64_t, int64_t, int64_t, int64_t>& problemShape,
                               const MegaMoeImpl::Bf16GMMAddrInfo& gmmAddrInfo, uint32_t& startBlockIdx,
-                              uint32_t expertIdx)
+                              uint32_t expertIdx, uint32_t firstLocal = 0, uint32_t count = ~0U)
 {
     if (gmmAddrInfo.timer != nullptr) {
         gmmAddrInfo.timer->SetSlice(expertIdx, 0, Get<M_VALUE>(problemShape));
@@ -1008,7 +1008,9 @@ __aicore__ inline void GMM1DW(BackwardGroupMatmulParam<ColumnMajor, RowMajor, 0,
         (gmm1Params.blockIdx < startBlockIdx ? gmm1Params.blockIdx + gmm1Params.blockNum : gmm1Params.blockIdx) -
         startBlockIdx;
 
-    for (uint32_t loopIdx = startLoopIdx; loopIdx < coreLoops; loopIdx += gmm1Params.blockNum) {
+    // The early and residual calls use the same rotation and own disjoint, whole output tiles.
+    for (uint32_t loopIdx = startLoopIdx + firstLocal * gmm1Params.blockNum; loopIdx < coreLoops && count != 0U;
+         loopIdx += gmm1Params.blockNum, --count) {
         const Catlass::GemmCoord blockCoord = scheduler.GetBlockCoord(loopIdx);
         Catlass::GemmCoord actualShape = scheduler.GetActualBlockShape(blockCoord);
         const uint32_t mLoc = blockCoord.m() * tileM;

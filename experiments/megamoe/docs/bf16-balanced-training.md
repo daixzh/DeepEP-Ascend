@@ -10,7 +10,7 @@
 | --- | --- | --- |
 | `source_replay` | 关闭 | 保存分发前的 X，反向重新分发。直接读取 Home 权重，前反向按需恢复紧凑副本，使用独立的 X 和 dY 区域 |
 | `expert_backward_pipeline` | 关闭 | 均衡 SwiGLU 反向行数。在有副本梯度映射且满足内核条件时，按专家 dZ 就绪顺序推进 dX，并按实际行数和矩阵分块调度 dW |
-| `expert_backward_stages` | `None` | 流水默认启用 `swiglu`、`dw`、`dx`。显式传入非空且不重复的列表或元组会替换默认值。下方三个重叠阶段分别可选，均要求选择 `dx` |
+| `expert_backward_stages` | `None` | 流水默认启用 `swiglu`、`dw`、`dx`。显式传入非空且不重复的列表或元组会替换默认值。下方重叠阶段分别可选，均要求选择 `dx` |
 | `compact_replica_weights` | 关闭 | 共享融合、原生重分发时，先确认规划成功，再由调用流预载副本，省去核内副本读取描述符。可独立于反向流水开启 |
 | `x_relay` | 关闭 | 将 X 分段发给各远端节点的代理，再由目的卡在节点内合并连续行读取。仅当反向也重分发 X 时才中转反向 X。dY 保持直传 |
 
@@ -35,12 +35,13 @@ BF16 训练要求 `api_protocol=17` 和 `balance_protocol=4`。启用表中任�
 | `joint_publish` | 存在分块归并映射时，在本卡路由权重梯度就绪后合并发布 dX 和 dP。沿用独立的返回区域，将返回段的跨 rank 同步从三次减为一次。 |
 | `early_dw2` | 矩阵核等待下一专家 dZ 时，处理先前专家的 dW2 分块。每核在分块边界检查 dX 就绪状态，收尾阶段跳过本核已完成的分块。 |
 | `early_replica_dw1` | 副本 dX 写回后，提前计算并发布该副本的 dW1。常驻专家仍按原顺序计算。 |
+| `priority_dw1` | 副本及有副本的常驻专家完成 dX 后，每个矩阵核先计算至多一个完整 K 的 dW1 输出块，收尾时优先补齐剩余块。同时指定 `early_replica_dw1` 时，以此分块策略为准。 |
 
-逐专家 dX 未命中时，两个权重梯度阶段保留原计算顺序。提前执行的 dW2 数量还取决于实际等待时间。测试可在原有比例规划、保存模式 `none` 和 Schedule 0 参数下追加以下选项。测试进程会检查实际反向调用记录的阶段和权重梯度精度。
+有副本的常驻专家指参与副本梯度归并的路由专家，与模型的共享专家分支相互独立。逐专家 dX 未命中时，重算及权重梯度保留原调度。提前执行的 dW2 数量还取决于实际等待时间。测试可在原有比例规划、保存模式 `none` 和 Schedule 0 参数下追加以下选项。测试进程会检查实际反向调用记录的阶段和权重梯度精度。
 
 ```bash
 --expert-backward-pipeline --weight-grad-dtype bf16 \
-    --expert-backward-stages swiglu dw dx joint_publish early_dw2 early_replica_dw1
+    --expert-backward-stages swiglu dw dx joint_publish early_dw2 priority_dw1
 ```
 
 ### 共享专家输入和裁剪

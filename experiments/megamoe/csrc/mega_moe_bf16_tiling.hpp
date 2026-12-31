@@ -36,9 +36,10 @@ enum MegaMoeBf16Switch : uint32_t {
     kMegaMoeBf16JointPublish = 1U << 8,
     kMegaMoeBf16EarlyDw2 = 1U << 9,
     kMegaMoeBf16EarlyReplicaDw1 = 1U << 10,
+    kMegaMoeBf16PriorityDw1 = 1U << 11,
 };
 
-constexpr uint32_t kExpertBackwardStageMask = 63U;
+constexpr uint32_t kExpertBackwardStageMask = 127U;
 
 constexpr bool ValidExpertBackwardMask(int64_t mask)
 {
@@ -47,9 +48,8 @@ constexpr bool ValidExpertBackwardMask(int64_t mask)
 
 constexpr uint32_t ExpertBackwardStages(uint32_t mask)
 {
-    return ((mask & 1U) ? kMegaMoeBf16BalanceSwiglu : 0U) | ((mask & 2U) ? kMegaMoeBf16BalanceDw : 0U) |
-           ((mask & 4U) ? kMegaMoeBf16ExpertDx : 0U) | ((mask & 8U) ? kMegaMoeBf16JointPublish : 0U) |
-           ((mask & 16U) ? kMegaMoeBf16EarlyDw2 : 0U) | ((mask & 32U) ? kMegaMoeBf16EarlyReplicaDw1 : 0U);
+    // The public stage bits form a contiguous range directly above the five plan switches.
+    return (mask & kExpertBackwardStageMask) << 5U;
 }
 
 struct MegaMoeBf16TilingData {

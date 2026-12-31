@@ -124,12 +124,14 @@ static void CheckShapes()
     static_assert(ExpertBackwardStages(2) == kMegaMoeBf16BalanceDw);
     static_assert(ExpertBackwardStages(4) == kMegaMoeBf16ExpertDx);
     static_assert(!ValidExpertBackwardMask(-1) && !ValidExpertBackwardMask(0) && !ValidExpertBackwardMask(64));
-    for (uint32_t mask = 1; mask <= 63; ++mask) {
+    static_assert(!ValidExpertBackwardMask(128 | 4));
+    for (uint32_t mask = 1; mask <= kExpertBackwardStageMask; ++mask) {
         assert(ValidExpertBackwardMask(mask) == (mask < 8 || (mask & 4U) != 0));
         const auto stages = ExpertBackwardStages(mask);
         assert(bool(stages & kMegaMoeBf16JointPublish) == bool(mask & 8U));
         assert(bool(stages & kMegaMoeBf16EarlyDw2) == bool(mask & 16U));
         assert(bool(stages & kMegaMoeBf16EarlyReplicaDw1) == bool(mask & 32U));
+        assert(bool(stages & kMegaMoeBf16PriorityDw1) == bool(mask & 64U));
         assert(bool(stages & kMegaMoeBf16ExpertDx) == bool(mask & 4));
         assert(bool(stages & kMegaMoeBf16BalanceDw) == bool(mask & 2));
         assert(bool(stages & kMegaMoeBf16BalanceSwiglu) == bool(mask & 1));
