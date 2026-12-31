@@ -124,7 +124,7 @@ BackwardResult BF16Plan::backward(torch::Tensor gradY, torch::Tensor topkWeights
                     (sourceReplay && compactReplicaWeights && shared.empty() && !restoreReplicasInKernel),
                 "source replay requires source X and preloaded compact weights");
     const bool pipeline = tiling.bf16Switches & kMegaMoeBf16ExpertBackwardPipeline;
-    TORCH_CHECK(expertBackwardMask > 0 && expertBackwardMask <= 7 && (pipeline || expertBackwardMask == 7),
+    TORCH_CHECK(ValidExpertBackwardMask(expertBackwardMask) && (pipeline || expertBackwardMask == 7),
                 "invalid expert backward stages for this plan");
     if (pipeline) {
         TORCH_CHECK(!restoreReplicasInKernel && weightLayout.transW && (shared.empty() || sourceReplay),

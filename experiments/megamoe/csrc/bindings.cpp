@@ -4,6 +4,7 @@
 #include <torch/extension.h>
 #include <torch_npu/csrc/aten/common/from_blob.h>
 #include "plan.hpp"
+#include "mega_moe_bf16_tiling.hpp"
 #include "host_utils.hpp"
 #include "balance.hpp"
 #include "kernels/mega_moe/common/moonep_rank_layout.hpp"
@@ -290,6 +291,7 @@ PYBIND11_MODULE(_C, module)
 #if DEEPEP_MEGAMOE_BUILD_BF16_TRAIN
     module.attr("balance_protocol") = 4;
     module.attr("bf16_training_options_protocol") = 1;
+    module.attr("bf16_expert_backward_mask") = kExpertBackwardStageMask;
     module.attr("_k3_balanced_situ") = 1;
     module.attr("bf16_forward_schedule") = 0;
     module.def("bf16_buffer_size", &deepep::megamoe::bf16::buffer_size, py::arg("max_tokens"), py::arg("hidden"),

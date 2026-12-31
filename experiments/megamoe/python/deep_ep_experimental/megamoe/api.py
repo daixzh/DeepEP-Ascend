@@ -39,7 +39,14 @@ class _PreparedProtocol(NamedTuple):
     mean_bs: int
 
 
-_EXPERT_STAGE_BITS = {"swiglu": 1, "dw": 2, "dx": 4}
+_EXPERT_STAGE_BITS = {
+    "swiglu": 1,
+    "dw": 2,
+    "dx": 4,
+    "joint_publish": 8,
+    "early_dw2": 16,
+    "early_replica_dw1": 32,
+}
 
 
 class _TrainingOptions(NamedTuple):

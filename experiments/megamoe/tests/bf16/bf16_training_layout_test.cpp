@@ -2,6 +2,7 @@
 #include "common/mega_moe_bf16_x_relay.hpp"
 #include "common/mega_moe_bf16_training.hpp"
 #include "mega_moe_bf16_tiling.hpp"
+#include "stage/mega_moe_staged_wave_backward.hpp"
 #include <algorithm>
 #include <array>
 #include <random>
@@ -90,14 +91,45 @@ static void CheckDw()
     }
 }
 
+// An interrupted core resumes at its own first uncomputed tile, including zero-work cores.
+static void CheckDw2Prefixes()
+{
+    std::mt19937 rng(27);
+    for (uint32_t cores : {16U, 28U, 32U}) {
+        for (uint32_t hidden : {256U, 1536U, 3072U}) {
+            const Dw2TilePlan plan(hidden, hidden + 256);
+            uint32_t start = 0;
+            for (uint32_t e = 0; e < kMaxLocalExperts; ++e) {
+                if (e % 5 == 0) continue;
+                if (e % 2 == 0) start = rng() % cores;
+                std::vector<unsigned> visits(plan.total);
+                for (uint32_t core = 0; core < cores; ++core) {
+                    const auto count = plan.Owned(core, start, cores);
+                    const auto first = plan.First(core, start, cores);
+                    const auto done = rng() % (count + 1U);
+                    for (uint32_t j = 0; j < done; ++j) ++visits.at(first + j * cores);
+                    for (uint32_t j = first + done * cores; j < plan.total; j += cores) ++visits.at(j);
+                }
+                for (auto visitsPerTile : visits) assert(visitsPerTile == 1U);
+                start = plan.NextStart(start, cores);
+            }
+        }
+    }
+}
+
 static void CheckShapes()
 {
     using namespace Bf16Training;
     static_assert(ExpertBackwardStages(1) == kMegaMoeBf16BalanceSwiglu);
     static_assert(ExpertBackwardStages(2) == kMegaMoeBf16BalanceDw);
     static_assert(ExpertBackwardStages(4) == kMegaMoeBf16ExpertDx);
-    for (uint32_t mask = 0; mask < 8; ++mask) {
+    static_assert(!ValidExpertBackwardMask(-1) && !ValidExpertBackwardMask(0) && !ValidExpertBackwardMask(64));
+    for (uint32_t mask = 1; mask <= 63; ++mask) {
+        assert(ValidExpertBackwardMask(mask) == (mask < 8 || (mask & 4U) != 0));
         const auto stages = ExpertBackwardStages(mask);
+        assert(bool(stages & kMegaMoeBf16JointPublish) == bool(mask & 8U));
+        assert(bool(stages & kMegaMoeBf16EarlyDw2) == bool(mask & 16U));
+        assert(bool(stages & kMegaMoeBf16EarlyReplicaDw1) == bool(mask & 32U));
         assert(bool(stages & kMegaMoeBf16ExpertDx) == bool(mask & 4));
         assert(bool(stages & kMegaMoeBf16BalanceDw) == bool(mask & 2));
         assert(bool(stages & kMegaMoeBf16BalanceSwiglu) == bool(mask & 1));
@@ -219,6 +251,7 @@ int main()
     CheckDispatchScratch();
     CheckReplayScratch();
     CheckShapes();
+    CheckDw2Prefixes();
     for (uint32_t world : {8U, 16U, 32U, 64U, 128U})
         for (uint32_t width : {0U, 4U, 8U, world})
             for (uint32_t rows : {1U, 4096U, 8191U, 8192U, 65536U})

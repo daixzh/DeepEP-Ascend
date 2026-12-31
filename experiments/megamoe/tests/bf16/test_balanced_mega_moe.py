@@ -28,13 +28,18 @@ def arguments(argv=None):
     parser.add_argument("--gradient-return", choices=("tile", "staged"), default="tile")
     parser.add_argument("--fuse-shared-and-redispatch", action="store_true")
     parser.add_argument("--compact-replica-weights", action="store_true")
-    parser.add_argument("--expert-backward-stages", nargs="+", choices=("swiglu", "dw", "dx"))
+    parser.add_argument(
+        "--expert-backward-stages",
+        nargs="+",
+        choices=("swiglu", "dw", "dx", "joint_publish", "early_dw2", "early_replica_dw1"),
+    )
     parser.add_argument("--rank-planner", action="store_true", help="Run online MoonEP rank planning")
     parser.add_argument("--home", type=int, default=2)
     parser.add_argument("--replica-slots", type=int, default=2)
     parser.add_argument("--topk", type=int, default=2)
     parser.add_argument("--save", choices=("bf16", "mxfp8", "none"), default="bf16")
     parser.add_argument("--probability-dtype", choices=("bf16", "fp32"), default="fp32")
+    parser.add_argument("--weight-grad-dtype", choices=("bf16", "fp32"), default="fp32")
     parser.add_argument("--expect-schedule", type=int, choices=(0,), default=0)
     parser.add_argument("--tile-rows", type=int, default=256)
     parser.add_argument("--min-transfer-rows", type=int, default=256)
@@ -62,6 +67,8 @@ def arguments(argv=None):
     if stages:
         if not args.expert_backward_pipeline or len(set(stages)) != len(stages):
             parser.error("stage selection requires --expert-backward-pipeline and distinct stages")
+        if "dx" not in stages and set(stages) - {"swiglu", "dw"}:
+            parser.error("expert overlap stages require dx")
         args.training["expert_backward_stages"] = tuple(stages)
     if args.training:
         if not args.proportional or args.gradient_return != "tile":
@@ -189,6 +196,8 @@ def run_path(torch, group, args, balanced, payloads, weights, hccl):
             for shape in ((1, 2 * args.ffn, args.hidden), (1, args.hidden, args.ffn))
         )
 
+    dw_dtype = torch.bfloat16 if args.weight_grad_dtype == "bf16" else torch.float32
+
     def invoke(y, w1, w2, plan):
         if fused:
             balanced_bf16_mega_moe(
@@ -198,13 +207,16 @@ def run_path(torch, group, args, balanced, payloads, weights, hccl):
                 buffer,
                 plan=plan,
                 activation_clamp=args.clamp,
+                weight_grad_dtype=dw_dtype,
                 shared_l1_weights=shared[0],
                 shared_l2_weights=shared[1],
             )
         elif balanced:
-            balanced_bf16_mega_moe(y, w1, w2, buffer, plan=plan, activation_clamp=args.clamp)
+            balanced_bf16_mega_moe(
+                y, w1, w2, buffer, plan=plan, activation_clamp=args.clamp, weight_grad_dtype=dw_dtype
+            )
         else:
-            bf16_mega_moe(y, w1, w2, buffer, activation_clamp=args.clamp)
+            bf16_mega_moe(y, w1, w2, buffer, activation_clamp=args.clamp, weight_grad_dtype=dw_dtype)
             if shared:
                 from torch.nn import functional as F
 
@@ -216,8 +228,12 @@ def run_path(torch, group, args, balanced, payloads, weights, hccl):
             from replay_checks import check_training
 
             check_training(y, buffer)
+            ctx = y.grad_fn
+            if ctx.call.training.expert_backward_stages != args.training.get("expert_backward_stages"):
+                raise AssertionError("backward stages mismatch")
+            if ctx.call.fp32_weight_grad != (dw_dtype == torch.float32):
+                raise AssertionError("weight gradient dtype mismatch")
             if fused:
-                ctx = y.grad_fn
                 if buffer.in_kernel_backward_restore or not buffer.redispatch_x or ctx.call.online_plan is not None:
                     raise AssertionError("shared pipeline did not use admitted placement and pre-backward restore")
                 if (
@@ -227,8 +243,6 @@ def run_path(torch, group, args, balanced, payloads, weights, hccl):
                     raise AssertionError("shared replica layout mismatch")
                 if args.compact_replica_weights and ctx.call.execution is not None:
                     raise AssertionError("shared preloaded weights retained in backward context")
-                if buffer.expert_backward_stages != args.training.get("expert_backward_stages"):
-                    raise AssertionError("shared backward stages mismatch")
         return y
 
     try:

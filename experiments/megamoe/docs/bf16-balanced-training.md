@@ -10,7 +10,7 @@
 | --- | --- | --- |
 | `source_replay` | 关闭 | 保存分发前的 X，反向重新分发。直接读取 Home 权重，前反向按需恢复紧凑副本，使用独立的 X 和 dY 区域 |
 | `expert_backward_pipeline` | 关闭 | 均衡 SwiGLU 反向行数。在有副本梯度映射且满足内核条件时，按专家 dZ 就绪顺序推进 dX，并按实际行数和矩阵分块调度 dW |
-| `expert_backward_stages` | `None` | 开启流水后默认启用全部阶段。可传入非空且不重复的列表或元组，从 `swiglu`（按行均衡）、`dw`（权重梯度分块均衡）、`dx`（逐专家输入梯度）中选择 |
+| `expert_backward_stages` | `None` | 流水默认启用 `swiglu`、`dw`、`dx`。显式传入非空且不重复的列表或元组会替换默认值。下方三个重叠阶段分别可选，均要求选择 `dx` |
 | `compact_replica_weights` | 关闭 | 共享融合、原生重分发时，先确认规划成功，再由调用流预载副本，省去核内副本读取描述符。可独立于反向流水开启 |
 | `x_relay` | 关闭 | 将 X 分段发给各远端节点的代理，再由目的卡在节点内合并连续行读取。仅当反向也重分发 X 时才中转反向 X。dY 保持直传 |
 
@@ -24,7 +24,24 @@ BF16 训练要求 `api_protocol=17` 和 `balance_protocol=4`。启用表中任�
 
 `balanced_bf16_mega_moe` 默认以 FP32 计算和归并专家权重梯度。显式传入 `weight_grad_dtype=torch.bfloat16` 可选用 BF16。若只传入 `weight_grad_out`，梯度精度由目标张量决定。路由与共享专家的目标缓冲区必须使用相同精度。前向权重保持 BF16。
 
-普通 `SymmBuffer` 的 `save_dispatched_x` 默认为 `False`，`BalancedBF16Buffer` 默认为 `True`。开启源输入回放后，内部缓冲区不再保存分发后的 X。使用 `gmm1_save_type="none"` 时，满足整行归约条件的普通重算路径可以提前执行 dW2，再以 dX 覆盖已消费的 dO。启用源输入回放或逐专家反向流水后，dO 保留到独立的 dW2 阶段。
+普通 `SymmBuffer` 的 `save_dispatched_x` 默认为 `False`，`BalancedBF16Buffer` 默认为 `True`。开启源输入回放后，内部缓冲区不再保存分发后的 X。使用 `gmm1_save_type="none"` 时，满足整行归约条件的普通重算路径可以提前执行 dW2，再以 dX 覆盖已消费的 dO。启用源输入回放或逐专家反向流水时，dO 不会被 dX 覆盖。逐专家 dX 继续复用完成反向的 Gate 区域。
+
+### 反向重叠阶段
+
+在 `expert_backward_pipeline=True` 下，可将以下阶段加入 `expert_backward_stages`。各 rank 传入相同的列表。旧版扩展仍可使用原有阶段，新阶段需同步重编并安装完整 wheel。
+
+| 阶段 | 行为 |
+| --- | --- |
+| `joint_publish` | 存在分块归并映射时，在本卡路由权重梯度就绪后合并发布 dX 和 dP。沿用独立的返回区域，将返回段的跨 rank 同步从三次减为一次。 |
+| `early_dw2` | 矩阵核等待下一专家 dZ 时，处理先前专家的 dW2 分块。每核在分块边界检查 dX 就绪状态，收尾阶段跳过本核已完成的分块。 |
+| `early_replica_dw1` | 副本 dX 写回后，提前计算并发布该副本的 dW1。常驻专家仍按原顺序计算。 |
+
+逐专家 dX 未命中时，两个权重梯度阶段保留原计算顺序。提前执行的 dW2 数量还取决于实际等待时间。测试可在原有比例规划、保存模式 `none` 和 Schedule 0 参数下追加以下选项。测试进程会检查实际反向调用记录的阶段和权重梯度精度。
+
+```bash
+--expert-backward-pipeline --weight-grad-dtype bf16 \
+    --expert-backward-stages swiglu dw dx joint_publish early_dw2 early_replica_dw1
+```
 
 ### 共享专家输入和裁剪
 
