@@ -2307,6 +2307,8 @@ __aicore__ inline void MegaMoeBF16Backward<TopkWeightT>::UnpermuteBackward(bool 
     expandedRowIdxGather.SetGlobalBuffer((__gm__ int32_t*)params_.workspaceInfo.expandedRowIdxGather);
     GlobalTensor<QuantOutType> ptrD;
     ptrD.SetGlobalBuffer((__gm__ QuantOutType*)params_.peermemInfo.ptrD);
+    // Combine writes this symmetric window from peers, including on repeated backward calls.
+    ptrD.SetL2CacheHint(AscendC::CacheMode::CACHE_MODE_DISABLE);
     GlobalTensor<QuantOutType> gradX;
     gradX.SetGlobalBuffer((__gm__ QuantOutType*)params_.y2GmAddr);
     GlobalTensor<QuantOutType> sharedGrad;
