@@ -83,8 +83,10 @@ struct MegaMoeBf16TilingData {
     uint64_t homeWeights[2]{};
     uint64_t peerHomeWeights{0};
     uint64_t replaySourceX{0};
-    uint64_t plannerStatus{0};  // Forward admission, one completion word per EP rank.
-    uint32_t bf16Switches{0};   // Runtime MegaMoeBf16Switch mask; 0 keeps the baseline.
+    uint64_t plannerStatus{0};   // Forward admission, one completion word per EP rank.
+    uint32_t bf16Switches{0};    // Runtime MegaMoeBf16Switch mask; 0 keeps the baseline.
+    uint32_t fp32WeightGrad{0};  // 1=FP32 routed dW & packed FP32 replica partials, 0=BF16.
+    uint64_t ownerDwScratch{0};  // Optional local GM scratch for 56-QP Owner dW UDMA GET.
     MegaMoeImpl::SharedBF16Args shared{};
     // Nonzero only when a remote node needs an X proxy.
     uint64_t xRelayBase{0};

@@ -203,6 +203,11 @@ static void CheckReplayScratch()
                     const uint64_t outside = replay.replayTailBytes + replay.replayHpBytes;
                     assert(original.controlOffset == replay.controlOffset + outside);
                     assert(original.totalBytes == replay.totalBytes + outside);
+                    assert(original.ownerAssistOffset == replay.ownerAssistOffset + outside);
+                    assert(replay.ownerAssistOffset % 64U == 0U);
+                    assert(replay.ownerAssistOffset > replay.dxReadyOffset);
+                    assert(replay.totalBytes >=
+                           replay.ownerAssistOffset + 32ULL * (2 + 2 * MegaMoeBalance::kMaxHomeExperts) * 64U);
                 }
             }
         }

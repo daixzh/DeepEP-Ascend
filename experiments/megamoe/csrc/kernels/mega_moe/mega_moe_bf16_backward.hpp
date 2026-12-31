@@ -150,9 +150,33 @@ public:
                               worldSize_ * (expertPerRank_ - home) >= workers;
         gradients_.Init(map, offset, home, bf16WinRankAddr, rankId_, worldSize_, expertPerRank_, k_, n_ / 2,
                         params_.tilingData->peerHomeWeights != 0ULL,
-                        parallel ? bwWs_.ptrSharedSync + 13U * 64U : nullptr, blockIdx_, !TransposedWeights());
-        prioritizeReplicas_ = (params_.tilingData->replaySourceX || params_.tilingData->shared.w1) && gradients_.map &&
-                              MegaMoeBF16Impl::UseGmForBackwardDataGrad(savedGateUpMode_);
+                        parallel ? bwWs_.ptrSharedSync + 13U * 64U : nullptr, blockIdx_, !TransposedWeights(),
+                        params_.tilingData->fp32WeightGrad != 0U);
+        prioritizeReplicas_ =
+            (params_.tilingData->replaySourceX || params_.tilingData->shared.w1) && gradients_.map && UseGmDxPhase();
+    }
+    __aicore__ inline bool UseRecomputeReuseDO() const
+    {
+        // The explicit expert pipeline consumes dZ in physical slot order and
+        // keeps dO intact for the separate dW2 phase.
+        return savedGateUpMode_ == MegaMoeBF16Impl::kSaveNone && !UseSourceReplay() &&
+               !HasBackwardStage(kMegaMoeBf16ExpertBackwardPipeline) &&
+               MegaMoeBF16Impl::UseWholeRowTopkGrad(savedGateUpMode_, n_ / 2);
+    }
+    __aicore__ inline bool UseGmDxPhase() const
+    {
+        return MegaMoeBF16Impl::UseGmForBackwardDataGrad(savedGateUpMode_) || UseRecomputeReuseDO();
+    }
+    __aicore__ inline __gm__ int32_t* DoReleasedFlag(uint32_t expert) const
+    {
+        if (bwWs_.ptrBwFlagDOReleased != nullptr) {
+            return reinterpret_cast<__gm__ int32_t*>(bwWs_.ptrBwFlagDOReleased) + expert * INT_CACHELINE;
+        }
+        return reinterpret_cast<__gm__ int32_t*>(bwWs_.ptrBwFlagDXReady) + expert * INT_CACHELINE + 8;
+    }
+    __aicore__ inline GM_ADDR DxGmBase() const
+    {
+        return bwWs_.ptrDX != nullptr ? bwWs_.ptrDX : bwWs_.ptrDO;
     }
     __aicore__ inline void Process(bool dyPublishedDuringShared, bool doDispatchedDuringShared = false,
                                    bool w2PreRestored = false, bool w1PreRestored = false,
@@ -716,7 +740,6 @@ private:
     uint16_t gmm2PingPongIdx_ = 0;
     uint32_t borrowedDw2Tiles_ = 0;
     uint32_t borrowedDw2PerExpert_[64] = {};
-    static constexpr uint32_t kTailExperts = 16;
     uint32_t dwStarts_[MegaMoeBF16Impl::kMaxLocalExperts] = {};
     bool balancedDw_ = false;
 
@@ -728,16 +751,14 @@ private:
     __aicore__ inline void PlanReplicaTails()
     {
         if (!dynamicReplicaSchedule_ || savedGateUpMode_ != MegaMoeBF16Impl::kSaveBf16 ||
-            expertPerRank_ > kTailExperts || blockNum_ > 256U)
+            expertPerRank_ > MegaMoeBF16Impl::kMaxLocalExperts || blockNum_ > 256U)
             return;
-        PlanDw<kTailExperts>(false);
+        PlanDw(false);
     }
 
-    // Keep the smaller local array for the saved-BF16 replica schedule.
-    template <uint32_t MaxSlots>
     __aicore__ inline void PlanDw(bool allowPairedTails)
     {
-        uint32_t cost[MaxSlots] = {};
+        uint32_t cost[MegaMoeBF16Impl::kMaxLocalExperts] = {};
         int64_t rowCursor = 0;
         for (uint32_t e = 0; e < expertPerRank_; ++e) {
             const int64_t rows = NextPhysicalRows(e, rowCursor);
@@ -1437,7 +1458,8 @@ __aicore__ inline void MegaMoeBF16Backward<TopkWeightT>::ClearGradWeightPlane(GM
 {
     constexpr uint64_t WORD_BYTES = sizeof(uint32_t);
     constexpr uint64_t WORDS_PER_32_BYTES = ALIGN_32 / WORD_BYTES;
-    const uint64_t planeBytes = planeElements * sizeof(bfloat16_t);
+    const uint64_t dwBytes = params_.tilingData->fp32WeightGrad ? sizeof(float) : sizeof(bfloat16_t);
+    const uint64_t planeBytes = planeElements * dwBytes;
     const uint64_t planeWords = planeBytes / WORD_BYTES;
     const uint64_t wordsPerCoreUnaligned = (planeWords + blockAivNum_ - 1) / blockAivNum_;
     const uint64_t wordsPerCore =
@@ -1489,6 +1511,8 @@ __aicore__ inline void MegaMoeBF16Backward<TopkWeightT>::ClearEmptyExpertGradWei
             // In tile mode replica slots have no output plane; a shared
             // empty home's tiles are initialized by its owner consumer.
             if (gradients_.map && (expertIdx >= gradients_.home || gradients_.SharedHome(expertIdx))) continue;
+            if (!gradients_.map && params_.tilingData->homeCount > 0U && expertIdx >= params_.tilingData->homeCount)
+                continue;
             if (!zeroUbReady) {
                 // Reuse drained staging storage; InitGlobalMemory cannot follow TPipe allocation.
                 LocalTensor<int32_t> zeroUb =
@@ -1522,6 +1546,8 @@ __aicore__ inline void MegaMoeBF16Backward<TopkWeightT>::UpdateGlobalBuffer(Bf16
     gmmAddrInfo.timer = timer_;
     const int64_t base = rowBase < 0 ? cumMRows_ : rowBase;
     const uint64_t bf16 = sizeof(bfloat16_t);
+    const uint64_t dwBytes = params_.tilingData->fp32WeightGrad ? sizeof(float) : sizeof(bfloat16_t);
+    gmmAddrInfo.packedPartial = false;
     const bool home = expertIdx < params_.tilingData->homeCount;
     const uint64_t weightSlot = home ? expertIdx : (expertIdx - params_.tilingData->replicaWeightOffset);
     GM_ADDR weight1 = home ? reinterpret_cast<GM_ADDR>(params_.tilingData->homeWeights[0]) : params_.bGmAddr;
@@ -1557,7 +1583,7 @@ __aicore__ inline void MegaMoeBF16Backward<TopkWeightT>::UpdateGlobalBuffer(Bf16
             gmmAddrInfo.bGlobal = bwWs_.ptrGradZ + base * n_ * bf16;
         }
         if (!gradients_.map || expertIdx < gradients_.home)
-            gmmAddrInfo.cGlobal = gradWeight1GmAddr_ + static_cast<uint64_t>(expertIdx) * n_ * k_ * bf16;
+            gmmAddrInfo.cGlobal = gradWeight1GmAddr_ + static_cast<uint64_t>(expertIdx) * n_ * k_ * dwBytes;
     } else if (phase == BW_PHASE_DW2) {
         if (TransposedWeights()) {
             gmmAddrInfo.aGlobal = bwWs_.ptrDO + base * k_ * bf16;
@@ -1567,11 +1593,14 @@ __aicore__ inline void MegaMoeBF16Backward<TopkWeightT>::UpdateGlobalBuffer(Bf16
             gmmAddrInfo.bGlobal = bwWs_.ptrDO + base * k_ * bf16;
         }
         if (!gradients_.map || expertIdx < gradients_.home)
-            gmmAddrInfo.cGlobal = gradWeight2GmAddr_ + static_cast<uint64_t>(expertIdx) * k_ * (n_ / 2) * bf16;
+            gmmAddrInfo.cGlobal = gradWeight2GmAddr_ + static_cast<uint64_t>(expertIdx) * k_ * (n_ / 2) * dwBytes;
     }
     if (gradients_.map && (phase == BW_PHASE_DW1 || phase == BW_PHASE_DW2)) {
         const uint32_t matrix = phase == BW_PHASE_DW2 ? 1 : 0;
-        if (expertIdx >= gradients_.home) gmmAddrInfo.cGlobal = gradients_.Partial(rankId_, expertIdx, matrix);
+        if (expertIdx >= gradients_.home) {
+            gmmAddrInfo.cGlobal = gradients_.Partial(rankId_, expertIdx, matrix);
+            gmmAddrInfo.packedPartial = gradients_.packedPartials;
+        }
         if (expertIdx >= gradients_.home || gradients_.SharedHome(expertIdx)) {
             gmmAddrInfo.gradientFlags = gradients_.Flags(rankId_, expertIdx, matrix);
             gmmAddrInfo.gradientEpoch = gradients_.Epoch();
@@ -1606,11 +1635,12 @@ __aicore__ inline void MegaMoeBF16Backward<TopkWeightT>::GMM1RecomputePhase()
     Get<N_VALUE>(problemShape_) = n_;
     Get<K_VALUE>(problemShape_) = k_;
     uint32_t ordinal = 0;
-    for (uint32_t expertIdx = 0; expertIdx < expertPerRank_; expertIdx++) {
-        const int64_t expertRowBase = cumMRows_;
-        if (!UpdateGroupParams(expertIdx)) {
+    for (uint32_t visit = 0; visit < ExpertVisits(); ++visit) {
+        uint32_t expertIdx;
+        if (!UpdateScheduledExpert(visit, expertIdx)) {
             continue;
         }
+        const int64_t expertRowBase = cumMRows_;
         if constexpr (g_coreType == AscendC::AIC) {
             if (UseSourceReplay()) {
                 MegaMoeTrainTimerWaitScope wait(timer_, MegaMoeTrainTimer::AIC_SYNC_WAIT);
@@ -1620,7 +1650,7 @@ __aicore__ inline void MegaMoeBF16Backward<TopkWeightT>::GMM1RecomputePhase()
                 DataSyncBarrier<MemDsbT::ALL>();
             }
         }
-        UpdateGlobalBuffer(gmmAddrInfo, BW_PHASE_RECOMPUTE, expertIdx);
+        UpdateGlobalBuffer(gmmAddrInfo, BW_PHASE_RECOMPUTE, expertIdx, expertRowBase);
         const int64_t planeOffset =
             expertRowBase * (n_ / MegaMoeBF16BackwardCatlassImpl::SWIGLU_N_HALF) * sizeof(bfloat16_t);
         GroupMatmulRecompute(gmm1Params, problemShape_, gmmAddrInfo, bwWs_.ptrRecomputeGate + planeOffset,
@@ -1739,8 +1769,15 @@ __aicore__ inline void MegaMoeBF16Backward<TopkWeightT>::GMM2GradPhase()
                             gmm2Params.blockMmad.~DhpMmad();
                             uint32_t start = curStart, completed = 0;
                             {
-                                BackwardGroupMatmulParam<ColumnMajor, RowMajor, 1, true, true, true> dw;
-                                GMM2DW(dw, shape, addr, start, donor, curDone, 1, priority, arrivals, &completed);
+                                if (params_.tilingData->fp32WeightGrad) {
+                                    BackwardGroupMatmulParam<ColumnMajor, RowMajor, 1, true, true, true, float> dw;
+                                    GMM2DW<float>(dw, shape, addr, start, donor, curDone, 1, priority, arrivals,
+                                                  &completed);
+                                } else {
+                                    BackwardGroupMatmulParam<ColumnMajor, RowMajor, 1, true, true, true, bfloat16_t> dw;
+                                    GMM2DW<bfloat16_t>(dw, shape, addr, start, donor, curDone, 1, priority, arrivals,
+                                                       &completed);
+                                }
                             }
                             new (&gmm2Params.blockMmad) DhpMmad(gmm2Params.resource);
                             if (usePerExpertBorrow_) {
@@ -1910,7 +1947,7 @@ __aicore__ inline void MegaMoeBF16Backward<TopkWeightT>::GMM1GradReuseDOPhase()
         uint32_t expertIdx;
         if (!UpdateScheduledExpert(visit, expertIdx)) continue;
         auto* dzReady = reinterpret_cast<__gm__ int32_t*>(bwWs_.ptrBwFlagDZReady) + expertIdx * INT_CACHELINE;
-        auto* doReleased = reinterpret_cast<__gm__ int32_t*>(bwWs_.ptrBwFlagDOReleased) + expertIdx * INT_CACHELINE;
+        auto* doReleased = DoReleasedFlag(expertIdx);
         auto* dxReady = reinterpret_cast<__gm__ int32_t*>(bwWs_.ptrBwFlagDXReady) + expertIdx * INT_CACHELINE;
         const int64_t rows = Get<M_VALUE>(problemShape_);
         const int64_t rowBase = cumMRows_;
@@ -1930,7 +1967,6 @@ __aicore__ inline void MegaMoeBF16Backward<TopkWeightT>::GMM1GradReuseDOPhase()
 
             {
                 // Drain each CATLASS handle before another reuses its L1/L0 storage.
-                BackwardGroupMatmulParam<ColumnMajor, RowMajor, 1, true, true, true> dw2Params;
                 auto dwShape = problemShape_;
                 Get<M_VALUE>(dwShape) = TransW ? k_ : n_ / MegaMoeBF16BackwardCatlassImpl::SWIGLU_N_HALF;
                 Get<N_VALUE>(dwShape) = TransW ? n_ / MegaMoeBF16BackwardCatlassImpl::SWIGLU_N_HALF : k_;
@@ -1938,19 +1974,24 @@ __aicore__ inline void MegaMoeBF16Backward<TopkWeightT>::GMM1GradReuseDOPhase()
                 Bf16GMMAddrInfo dwAddr{};
                 UpdateGlobalBuffer(dwAddr, BW_PHASE_DW2, expertIdx, rowBase);
                 uint32_t skip = 0;
+                uint32_t localStart = 0;
                 if (usePerExpertBorrow_) {
-                    uint32_t start = Dw2Start(expertIdx);
+                    localStart = Dw2Start(expertIdx);
                     skip = borrowedDw2PerExpert_[expertIdx];
                     borrowedDw2PerExpert_[expertIdx] = 0;
-                    GMM2DW(dw2Params, dwShape, dwAddr, start, expertIdx, skip);
+                } else if (borrowedDw2Tiles_ != 0) {
+                    const MegaMoeBF16Impl::Dw2TilePlan dw2(Get<M_VALUE>(dwShape), Get<N_VALUE>(dwShape));
+                    const uint32_t local = dw2.Owned(blockIdx_, dw2StartBlockIdx, blockNum_);
+                    skip = borrowedDw2Tiles_ < local ? borrowedDw2Tiles_ : local;
+                    borrowedDw2Tiles_ -= skip;
+                }
+                uint32_t& startRef = usePerExpertBorrow_ ? localStart : dw2StartBlockIdx;
+                if (params_.tilingData->fp32WeightGrad) {
+                    BackwardGroupMatmulParam<ColumnMajor, RowMajor, 1, true, true, true, float> dw2Params;
+                    GMM2DW<float>(dw2Params, dwShape, dwAddr, startRef, expertIdx, skip);
                 } else {
-                    if (borrowedDw2Tiles_ != 0) {
-                        const MegaMoeBF16Impl::Dw2TilePlan dw2(Get<M_VALUE>(dwShape), Get<N_VALUE>(dwShape));
-                        const uint32_t local = dw2.Owned(dw2Params.blockIdx, dw2StartBlockIdx, blockNum_);
-                        skip = borrowedDw2Tiles_ < local ? borrowedDw2Tiles_ : local;
-                        borrowedDw2Tiles_ -= skip;
-                    }
-                    GMM2DW(dw2Params, dwShape, dwAddr, dw2StartBlockIdx, expertIdx, skip);
+                    BackwardGroupMatmulParam<ColumnMajor, RowMajor, 1, true, true, true, bfloat16_t> dw2Params;
+                    GMM2DW<bfloat16_t>(dw2Params, dwShape, dwAddr, startRef, expertIdx, skip);
                 }
                 PipeBarrier<PIPE_ALL>();  // retire this core's dO reads and dW2 writes
             }
@@ -1966,7 +2007,6 @@ __aicore__ inline void MegaMoeBF16Backward<TopkWeightT>::GMM1GradReuseDOPhase()
             // (prioritized before regular Home) so Owner's dX/Combine is never delayed.
             const bool earlyDw1 = gradients_.map && (expertIdx >= gradients_.home);
             if (earlyDw1) {
-                BackwardGroupMatmulParam<ColumnMajor, RowMajor, 0, true, true, true> dw1Params;
                 auto dwShape = problemShape_;
                 Get<M_VALUE>(dwShape) = TransW ? n_ : k_;
                 Get<N_VALUE>(dwShape) = TransW ? k_ : n_;
@@ -1974,7 +2014,13 @@ __aicore__ inline void MegaMoeBF16Backward<TopkWeightT>::GMM1GradReuseDOPhase()
                 Bf16GMMAddrInfo dwAddr{};
                 UpdateGlobalBuffer(dwAddr, BW_PHASE_DW1, expertIdx, rowBase);
                 if (balancedDw_) earlyDw1Start = dwStarts_[expertIdx] & 255U;
-                GMM1DW(dw1Params, dwShape, dwAddr, earlyDw1Start, expertIdx);
+                if (params_.tilingData->fp32WeightGrad) {
+                    BackwardGroupMatmulParam<ColumnMajor, RowMajor, 0, true, true, true, float> dw1Params;
+                    GMM1DW<float>(dw1Params, dwShape, dwAddr, earlyDw1Start, expertIdx);
+                } else {
+                    BackwardGroupMatmulParam<ColumnMajor, RowMajor, 0, true, true, true, bfloat16_t> dw1Params;
+                    GMM1DW<bfloat16_t>(dw1Params, dwShape, dwAddr, earlyDw1Start, expertIdx);
+                }
                 PipeBarrier<PIPE_ALL>();
             } else if (!ring) {
                 const bool isSharedHome = gradients_.map && gradients_.SharedHome(expertIdx);
@@ -1989,8 +2035,7 @@ __aicore__ inline void MegaMoeBF16Backward<TopkWeightT>::GMM1GradReuseDOPhase()
                 // Stagger GM dX by 1 expert: dW2[expertIdx] already hid the 32-core
                 // doReleased barrier for pendingDxExpert, eliminating AIC_BW_DO_REUSE_WAIT.
                 if (hasPendingDx) {
-                    auto* pendingDoReleased =
-                        reinterpret_cast<__gm__ int32_t*>(bwWs_.ptrBwFlagDOReleased) + pendingDxExpert * INT_CACHELINE;
+                    auto* pendingDoReleased = DoReleasedFlag(pendingDxExpert);
                     auto* pendingDxReady =
                         reinterpret_cast<__gm__ int32_t*>(bwWs_.ptrBwFlagDXReady) + pendingDxExpert * INT_CACHELINE;
                     if (timer_ != nullptr) {
@@ -2009,7 +2054,7 @@ __aicore__ inline void MegaMoeBF16Backward<TopkWeightT>::GMM1GradReuseDOPhase()
                     UpdateGlobalBuffer(dxAddr, BW_PHASE_GMM1GRAD, pendingDxExpert, pendingDxRowBase);
                     BackwardGroupMatmulParam<RowMajor, WeightLayout, 0, true, true, true> dxParams;
                     GMM1GradCombineGM<WeightLayout>(dxParams, params_, dxShape, dxAddr,
-                                                    bwWs_.ptrDX + pendingDxRowBase * k_ * sizeof(bfloat16_t),
+                                                    DxGmBase() + pendingDxRowBase * k_ * sizeof(bfloat16_t),
                                                     dxStartBlockIdx, pendingDxExpert, pendingDxReady);
                 }
                 hasPendingDx = true;
@@ -2029,7 +2074,7 @@ __aicore__ inline void MegaMoeBF16Backward<TopkWeightT>::GMM1GradReuseDOPhase()
         } else {
             BackwardGroupMatmulParam<RowMajor, WeightLayout, 0, true, true, true> dxParams;
             GMM1GradCombineGM<WeightLayout>(dxParams, params_, problemShape_, dxAddr,
-                                            bwWs_.ptrDX + rowBase * k_ * sizeof(bfloat16_t), dxStartBlockIdx, expertIdx,
+                                            DxGmBase() + rowBase * k_ * sizeof(bfloat16_t), dxStartBlockIdx, expertIdx,
                                             dxReady);
         }
         cumMRows_ += rows;
@@ -2044,7 +2089,6 @@ __aicore__ inline void MegaMoeBF16Backward<TopkWeightT>::GMM1GradReuseDOPhase()
                     timer_->SetSlice(dw1Expert, 0, epilogueDw1Rows);
                     timer_->SetTaskContext(-1, 2U);
                 }
-                BackwardGroupMatmulParam<ColumnMajor, RowMajor, 0, true, true, true> dw1Params;
                 auto dwShape = problemShape_;
                 Get<M_VALUE>(dwShape) = TransW ? n_ : k_;
                 Get<N_VALUE>(dwShape) = TransW ? k_ : n_;
@@ -2052,11 +2096,16 @@ __aicore__ inline void MegaMoeBF16Backward<TopkWeightT>::GMM1GradReuseDOPhase()
                 Bf16GMMAddrInfo dwAddr{};
                 UpdateGlobalBuffer(dwAddr, BW_PHASE_DW1, dw1Expert, epilogueDw1RowBase);
                 if (balancedDw_) earlyDw1Start = dwStarts_[dw1Expert] & 255U;
-                GMM1DW(dw1Params, dwShape, dwAddr, earlyDw1Start, dw1Expert);
+                if (params_.tilingData->fp32WeightGrad) {
+                    BackwardGroupMatmulParam<ColumnMajor, RowMajor, 0, true, true, true, float> dw1Params;
+                    GMM1DW<float>(dw1Params, dwShape, dwAddr, earlyDw1Start, dw1Expert);
+                } else {
+                    BackwardGroupMatmulParam<ColumnMajor, RowMajor, 0, true, true, true, bfloat16_t> dw1Params;
+                    GMM1DW<bfloat16_t>(dw1Params, dwShape, dwAddr, earlyDw1Start, dw1Expert);
+                }
                 PipeBarrier<PIPE_ALL>();
             }
-            auto* pendingDoReleased =
-                reinterpret_cast<__gm__ int32_t*>(bwWs_.ptrBwFlagDOReleased) + pendingDxExpert * INT_CACHELINE;
+            auto* pendingDoReleased = DoReleasedFlag(pendingDxExpert);
             auto* pendingDxReady =
                 reinterpret_cast<__gm__ int32_t*>(bwWs_.ptrBwFlagDXReady) + pendingDxExpert * INT_CACHELINE;
             if (timer_ != nullptr) {
@@ -2075,7 +2124,7 @@ __aicore__ inline void MegaMoeBF16Backward<TopkWeightT>::GMM1GradReuseDOPhase()
             UpdateGlobalBuffer(dxAddr, BW_PHASE_GMM1GRAD, pendingDxExpert, pendingDxRowBase);
             BackwardGroupMatmulParam<RowMajor, WeightLayout, 0, true, true, true> dxParams;
             GMM1GradCombineGM<WeightLayout>(dxParams, params_, dxShape, dxAddr,
-                                            bwWs_.ptrDX + pendingDxRowBase * k_ * sizeof(bfloat16_t), dxStartBlockIdx,
+                                            DxGmBase() + pendingDxRowBase * k_ * sizeof(bfloat16_t), dxStartBlockIdx,
                                             pendingDxExpert, pendingDxReady);
             AicBarrier(1U);
         }
@@ -2087,38 +2136,46 @@ template <bool TransW>
 __aicore__ inline void MegaMoeBF16Backward<TopkWeightT>::GMM1DWPhase()
 {
     using namespace MegaMoeBF16BackwardCatlassImpl;
-    Bf16GMMAddrInfo gmmAddrInfo{};
-    uint32_t startBlockIdx = 0;
-    BackwardGroupMatmulParam<ColumnMajor, RowMajor, 0, true, true, true> gmm1Params;
-    const uint32_t passes = gradients_.map ? 2U : 1U;
-    for (uint32_t pass = 0; pass < passes; ++pass) {
-        for (uint32_t expertIdx = 0; expertIdx < expertPerRank_; expertIdx++) {
-            if (gradients_.map) {
-                const bool isSharedHome = gradients_.SharedHome(expertIdx);
-                // Pass 0: SharedHome experts FIRST so Owner's AIV1 Reduce finishes early.
-                // Pass 1: Regular Home experts LAST to cushion AIV1 Reduce tail.
-                if ((pass == 0U) != isSharedHome) continue;
+    const auto run = [&](auto& gmm1Params) __aicore__ {
+        using OutputT = typename std::remove_reference_t<decltype(gmm1Params)>::OutputType;
+        Bf16GMMAddrInfo gmmAddrInfo{};
+        uint32_t startBlockIdx = 0;
+        const uint32_t passes = gradients_.map ? 2U : 1U;
+        for (uint32_t pass = 0; pass < passes; ++pass) {
+            for (uint32_t expertIdx = 0; expertIdx < expertPerRank_; expertIdx++) {
+                if (gradients_.map) {
+                    const bool isSharedHome = gradients_.SharedHome(expertIdx);
+                    // Pass 0: SharedHome experts FIRST so Owner's AIV1 Reduce finishes early.
+                    // Pass 1: Regular Home experts LAST to cushion AIV1 Reduce tail.
+                    if ((pass == 0U) != isSharedHome) continue;
+                }
+                int64_t rowBase = 0;
+                const int64_t me = ExpertRows(expertIdx, rowBase);
+                if (me <= 0) continue;
+                if ((gradients_.map && UseGmDxPhase() && expertIdx >= gradients_.home) ||
+                    static_cast<int32_t>(expertIdx) == epilogueDw1Expert_) {
+                    continue;
+                }
+                if constexpr (TransW) {
+                    Get<M_VALUE>(problemShape_) = n_;
+                    Get<N_VALUE>(problemShape_) = k_;
+                } else {
+                    Get<M_VALUE>(problemShape_) = k_;
+                    Get<N_VALUE>(problemShape_) = n_;
+                }
+                Get<K_VALUE>(problemShape_) = me;
+                UpdateGlobalBuffer(gmmAddrInfo, BW_PHASE_DW1, expertIdx, rowBase);
+                if (balancedDw_) startBlockIdx = dwStarts_[expertIdx] & 255U;
+                GMM1DW<OutputT>(gmm1Params, problemShape_, gmmAddrInfo, startBlockIdx, expertIdx);
             }
-            int64_t rowBase = 0;
-            const int64_t me = ExpertRows(expertIdx, rowBase);
-            if (me <= 0) continue;
-            if ((gradients_.map && MegaMoeBF16Impl::UseGmForBackwardDataGrad(savedGateUpMode_) &&
-                 expertIdx >= gradients_.home) ||
-                static_cast<int32_t>(expertIdx) == epilogueDw1Expert_) {
-                continue;
-            }
-            if constexpr (TransW) {
-                Get<M_VALUE>(problemShape_) = n_;
-                Get<N_VALUE>(problemShape_) = k_;
-            } else {
-                Get<M_VALUE>(problemShape_) = k_;
-                Get<N_VALUE>(problemShape_) = n_;
-            }
-            Get<K_VALUE>(problemShape_) = me;
-            UpdateGlobalBuffer(gmmAddrInfo, BW_PHASE_DW1, expertIdx, rowBase);
-            if (balancedDw_) startBlockIdx = dwStarts_[expertIdx] & 255U;
-            GMM1DW(gmm1Params, problemShape_, gmmAddrInfo, startBlockIdx, expertIdx);
         }
+    };
+    if (params_.tilingData->fp32WeightGrad) {
+        BackwardGroupMatmulParam<ColumnMajor, RowMajor, 0, true, true, true, float> gmm1Params;
+        run(gmm1Params);
+    } else {
+        BackwardGroupMatmulParam<ColumnMajor, RowMajor, 0, true, true, true, bfloat16_t> gmm1Params;
+        run(gmm1Params);
     }
 }
 
@@ -2127,27 +2184,36 @@ template <bool TransW>
 __aicore__ inline void MegaMoeBF16Backward<TopkWeightT>::GMM2DWPhase()
 {
     using namespace MegaMoeBF16BackwardCatlassImpl;
-    Bf16GMMAddrInfo gmmAddrInfo{};
-    uint32_t startBlockIdx = 0;
-    BackwardGroupMatmulParam<ColumnMajor, RowMajor, 1, true, true, true> gmm2Params;
-    cumMRows_ = 0;
-    for (uint32_t expertIdx = 0; expertIdx < expertPerRank_; expertIdx++) {
-        if (!UpdateGroupParams(expertIdx)) {
-            continue;
+    const auto run = [&](auto& gmm2Params) __aicore__ {
+        using OutputT = typename std::remove_reference_t<decltype(gmm2Params)>::OutputType;
+        Bf16GMMAddrInfo gmmAddrInfo{};
+        uint32_t startBlockIdx = 0;
+        cumMRows_ = 0;
+        for (uint32_t expertIdx = 0; expertIdx < expertPerRank_; expertIdx++) {
+            if (!UpdateGroupParams(expertIdx)) {
+                continue;
+            }
+            const int64_t me = Get<M_VALUE>(problemShape_);
+            if constexpr (TransW) {
+                Get<M_VALUE>(problemShape_) = k_;
+                Get<N_VALUE>(problemShape_) = n_ / MegaMoeBF16BackwardCatlassImpl::SWIGLU_N_HALF;
+            } else {
+                Get<M_VALUE>(problemShape_) = n_ / MegaMoeBF16BackwardCatlassImpl::SWIGLU_N_HALF;
+                Get<N_VALUE>(problemShape_) = k_;
+            }
+            Get<K_VALUE>(problemShape_) = me;
+            UpdateGlobalBuffer(gmmAddrInfo, BW_PHASE_DW2, expertIdx);
+            if (balancedDw_) startBlockIdx = dwStarts_[expertIdx] >> 8U;
+            GMM2DW<OutputT>(gmm2Params, problemShape_, gmmAddrInfo, startBlockIdx, expertIdx);
+            cumMRows_ += me;
         }
-        const int64_t me = Get<M_VALUE>(problemShape_);
-        if constexpr (TransW) {
-            Get<M_VALUE>(problemShape_) = k_;
-            Get<N_VALUE>(problemShape_) = n_ / MegaMoeBF16BackwardCatlassImpl::SWIGLU_N_HALF;
-        } else {
-            Get<M_VALUE>(problemShape_) = n_ / MegaMoeBF16BackwardCatlassImpl::SWIGLU_N_HALF;
-            Get<N_VALUE>(problemShape_) = k_;
-        }
-        Get<K_VALUE>(problemShape_) = me;
-        UpdateGlobalBuffer(gmmAddrInfo, BW_PHASE_DW2, expertIdx);
-        if (balancedDw_) startBlockIdx = dwStarts_[expertIdx] >> 8U;
-        GMM2DW(gmm2Params, problemShape_, gmmAddrInfo, startBlockIdx, expertIdx);
-        cumMRows_ += me;
+    };
+    if (params_.tilingData->fp32WeightGrad) {
+        BackwardGroupMatmulParam<ColumnMajor, RowMajor, 1, true, true, true, float> gmm2Params;
+        run(gmm2Params);
+    } else {
+        BackwardGroupMatmulParam<ColumnMajor, RowMajor, 1, true, true, true, bfloat16_t> gmm2Params;
+        run(gmm2Params);
     }
 }
 
@@ -2627,7 +2693,7 @@ __aicore__ inline void MegaMoeBF16Backward<TopkWeightT>::FetchReplay()
 #endif
     const bool stripeReplay = !sparseReplay && tiling.shared.w1 && savedGateUpMode_ == MegaMoeBF16Impl::kSaveBf16 &&
                               !allAivReplay && tiling.dispatchRanksPerNode &&
-                              worldSize_ > tiling.dispatchRanksPerNode && worldSize_ <= blockNum_;
+                              worldSize_ > tiling.dispatchRanksPerNode && worldSize_ <= 128U;
     for (uint32_t e = 0; e < expertPerRank_; ++e) {
         if (!UpdateGroupParams(e)) continue;
         const uint32_t rows = Get<M_VALUE>(problemShape_);
@@ -3132,7 +3198,7 @@ __aicore__ inline void MegaMoeBF16Backward<TopkWeightT>::Process(bool dyPublishe
     // UB output: AIC alternates dHp tiles between paired AIV slots, with a
     // completion handshake before reuse. Gate/Up comes from P0-C scratch.
     // P0 staging is disjoint from both work paths.
-    const bool useGmDataGrad = MegaMoeBF16Impl::UseGmForBackwardDataGrad(savedGateUpMode_);
+    const bool useGmDataGrad = UseGmDxPhase();
     // For recompute, only P1 needs GM dHp so one AIV can reduce a full row.
     // The later dX/Combine and dW phases keep their existing ownership.
     if (useGmDataGrad || MegaMoeBF16Impl::UseWholeRowTopkGrad(savedGateUpMode_, n_ / 2)) {
@@ -3165,7 +3231,7 @@ __aicore__ inline void MegaMoeBF16Backward<TopkWeightT>::Process(bool dyPublishe
             }
             if (HasBackwardStage(kMegaMoeBf16BalanceDw) && gradients_.map && !dynamicReplicaSchedule_ &&
                 params_.tilingData->transW && blockNum_ <= 256U) {
-                PlanDw<MegaMoeBF16Impl::kMaxLocalExperts>(true);
+                PlanDw(true);
             }
             if (!UseExpertDx()) {
                 // Pair-local events cover only local tiles; P2/P3 require every AIV's dZ stores.
@@ -3216,7 +3282,14 @@ __aicore__ inline void MegaMoeBF16Backward<TopkWeightT>::Process(bool dyPublishe
             if ((deferredSharedGrads || doDispatchedDuringShared) && gradients_.sharedHomes) {
                 WaitUntilGmFlagAtLeast(Aiv0Arrivals(2U), static_cast<int32_t>(2U * blockNum_));
             }
-            gradients_.Reduce(blockIdx_, blockNum_, gradWeight1GmAddr_, gradWeight2GmAddr_, useGmDataGrad, timer_);
+#if defined(DEEPEP_MEGAMOE_UDMA) && defined(__DAV_C310_VEC__)
+            const uint32_t sparseLanes = MegaMoeTransport::SparseQpLanes(params_.tilingData->udmaStages);
+            gradients_.BindUdma(reinterpret_cast<GM_ADDR>(params_.tilingData->ownerDwScratch), blockIdx_, blockNum_,
+                                MegaMoeBalance::GradientTiles::kOwnerWeightLanes, sparseLanes,
+                                params_.tilingData->dispatchRanksPerNode);
+#endif
+            gradients_.Reduce(blockIdx_, blockNum_, gradWeight1GmAddr_, gradWeight2GmAddr_, useGmDataGrad, timer_,
+                              bwWs_.ptrOwnerAssist);
         }
     } else {
         if constexpr (g_coreType == AscendC::AIV) {
@@ -3321,7 +3394,7 @@ __aicore__ inline void MegaMoeBF16Backward<TopkWeightT>::Process(bool dyPublishe
             // The saved path consumes every expert's dX release in Combine.
             // This also fences its dP partials. Both return planes are disjoint,
             // so publish them together before reading either one.
-            const bool publishTogether = savedGateUpMode_ == MegaMoeBF16Impl::kSaveBf16;
+            const bool publishTogether = savedGateUpMode_ == MegaMoeBF16Impl::kSaveBf16 || UseRecomputeReuseDO();
             if (subBlockIdx_ == 0) {
                 auto sendDp = [&]() __aicore__ {
                     TPipe topkGradPipe;
@@ -3355,6 +3428,21 @@ __aicore__ inline void MegaMoeBF16Backward<TopkWeightT>::Process(bool dyPublishe
                     UnpermuteTopkGrad(true);
                 }
                 PipeBarrier<PIPE_ALL>();
+                if (gradients_.sharedHomes && bwWs_.ptrOwnerAssist != nullptr) {
+#if defined(DEEPEP_MEGAMOE_UDMA) && defined(__DAV_C310_VEC__)
+                    const uint32_t sparseLanes = MegaMoeTransport::SparseQpLanes(params_.tilingData->udmaStages);
+                    const uint32_t tokenQp = TrainingUdmaQueueForOwner(
+                        blockIdx_, rankId_, worldSize_, params_.tilingData->dispatchRanksPerNode, blockNum_);
+#else
+                    constexpr uint32_t sparseLanes = 0U;
+                    constexpr uint32_t tokenQp = 0U;
+#endif
+                    gradients_.AssistReduce(blockIdx_, blockNum_, gradWeight1GmAddr_, gradWeight2GmAddr_, useGmDataGrad,
+                                            bwWs_.ptrOwnerAssist,
+                                            reinterpret_cast<GM_ADDR>(params_.tilingData->ownerDwScratch), tokenQp,
+                                            sparseLanes, timer_);
+                    PipeBarrier<PIPE_ALL>();
+                }
             } else {
                 // Match AIV0's epoch before the final window reuse barrier.
                 AdvanceAiv1SyncCounter(publishTogether ? 1 : 3);

@@ -21,7 +21,8 @@ struct BackwardWorkspaceLayout {
     // Replay owns a temporary dispatch allocation. In split mode dO and
     // the two recomputed halves use its aligned tail, not a live saved tensor.
     uint64_t controlOffset, totalBytes, replayTailBytes, replayHpBytes;
-    uint64_t stagedReadyOffset, wideDpOffset, restoreReadyOffset, sharedSyncOffset, dynamicScheduleOffset;
+    uint64_t stagedReadyOffset, wideDpOffset, restoreReadyOffset, sharedSyncOffset, dynamicScheduleOffset,
+        ownerAssistOffset;
     bool gmDataGrad, recompute;
     MEGA_MOE_WORKSPACE_HD constexpr BackwardWorkspaceLayout(uint64_t e, uint64_t r, uint64_t h, uint64_t n,
                                                             uint32_t splitExperts, uint32_t savedMode,
@@ -49,6 +50,7 @@ struct BackwardWorkspaceLayout {
           restoreReadyOffset(0),
           sharedSyncOffset(0),
           dynamicScheduleOffset(0),
+          ownerAssistOffset(0),
           gmDataGrad(UseGmForBackwardDataGrad(savedMode)),
           recompute(savedMode == kSaveNone)
     {
@@ -107,6 +109,12 @@ struct BackwardWorkspaceLayout {
             totalBytes = restoreReadyOffset +
                          MegaMoeBackwardRestore::ReadyBufferBytes(restoreReplicas, static_cast<uint32_t>(h),
                                                                   static_cast<uint32_t>(n), vectorCores / 2U);
+        }
+        if (vectorCores >= 2U) {
+            // Per-pair Owner dW AdaptiveHandoff slots: 2 status lines + 2*kMaxHomeExperts mid lines.
+            ownerAssistOffset = AlignUp(totalBytes, 64);
+            totalBytes = ownerAssistOffset + static_cast<uint64_t>(vectorCores / 2U) *
+                                                 (2ULL + 2ULL * MegaMoeBalance::kMaxHomeExperts) * 64ULL;
         }
     }
     template <typename Tiling>

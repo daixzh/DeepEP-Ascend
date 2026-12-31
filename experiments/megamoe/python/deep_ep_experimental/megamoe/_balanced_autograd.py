@@ -305,6 +305,7 @@ class BalancedBF16Function(torch.autograd.Function):
                     bool(shared),
                     call.training,
                     call.weight_version,
+                    call.fp32_weight_grad,
                 )
             )
             if owner.planner in RANK_PLANNERS:
@@ -347,17 +348,25 @@ class BalancedBF16Function(torch.autograd.Function):
             destinations = getattr(call, "weight_grad_out", None) or ()
             routed_destinations = destinations[:2]
             shared_destinations = destinations[2:]
+            dw_dtype = torch.float32 if call.fp32_weight_grad else torch.bfloat16
             shared_grads = ()
-            options = {"source_replay": True} if call.training.source_replay else {}
+            options = {"fp32_weight_grad": call.fp32_weight_grad}
+            if call.training.source_replay:
+                options["source_replay"] = True
             if shared:
                 source_x, sw1, sw2, _ = shared
                 shared_grads = (
-                    shared_destinations if shared_destinations else (torch.empty_like(sw1), torch.empty_like(sw2))
+                    shared_destinations
+                    if shared_destinations
+                    else (
+                        torch.empty_like(sw1, dtype=dw_dtype),
+                        torch.empty_like(sw2, dtype=dw_dtype),
+                    )
                 )
                 use_replay = bool(getattr(owner, "redispatch_x", True))
                 if use_replay and not ctx.separate:
                     dispatch = source_x
-                options = dict(shared=[*shared, *shared_grads], source_replay=use_replay)
+                options.update(shared=[*shared, *shared_grads], source_replay=use_replay)
                 if call.recompute_shared:
                     options["recompute_shared"] = True
                 if ctx.separate:

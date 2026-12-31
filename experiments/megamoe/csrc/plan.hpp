@@ -68,8 +68,8 @@ public:
          bool variable_token_counts = false, c10::optional<torch::Tensor> workspace_hint = c10::nullopt,
          const std::string& backend = "mte", c10::optional<torch::Tensor> context_hint = c10::nullopt,
          int64_t shared_intermediate = 0, bool is_a4w4 = false, uint64_t ll_channels = 0, uint32_t protocol_bs = 0,
-         bool all_equal = false, uint32_t wave_rows = 0, bool prefix_capable = false,
-         bool w8a8_training = false, int64_t max_recv_tokens = 0, bool route_weight_before_gmm2 = false);
+         bool all_equal = false, uint32_t wave_rows = 0, bool prefix_capable = false, bool w8a8_training = false,
+         int64_t max_recv_tokens = 0, bool route_weight_before_gmm2 = false);
     ~Plan();
 
     std::tuple<torch::Tensor, torch::Tensor> forward(
@@ -147,9 +147,8 @@ public:
 private:
     void InitW8A8Plan(torch::Tensor example, int64_t intermediate, int64_t topk, int64_t experts, int64_t world,
                       int64_t max_tokens, bool is_a8w4, int64_t shared_experts, int64_t ranks_per_node,
-                      uint64_t symmetric_address, int64_t symmetric_bytes,
-                      c10::optional<torch::Tensor> workspace_hint, bool w8a8_training, int64_t max_recv_tokens,
-                      bool route_weight_before_gmm2);
+                      uint64_t symmetric_address, int64_t symmetric_bytes, c10::optional<torch::Tensor> workspace_hint,
+                      bool w8a8_training, int64_t max_recv_tokens, bool route_weight_before_gmm2);
 
     std::tuple<torch::Tensor, torch::Tensor> ForwardW8A8Inference(
         torch::Tensor x, c10::optional<torch::Tensor> x_scales, torch::Tensor topk_ids, torch::Tensor topk_weights,
@@ -338,7 +337,7 @@ public:
         const std::vector<torch::Tensor>& shared = {}, bool recompute_shared = false, bool source_replay = false,
         const std::vector<torch::Tensor>& home_weights = {}, bool compact_replica_weights = false,
         bool restore_replicas_in_kernel = false, c10::optional<torch::Tensor> peer_home_weights = c10::nullopt,
-        c10::optional<std::vector<torch::Tensor>> weight_grad_out = c10::nullopt,
+        c10::optional<std::vector<torch::Tensor>> weight_grad_out = c10::nullopt, bool fp32_weight_grad = true,
         c10::optional<double> shared_activation_clamp = c10::nullopt, int64_t expert_backward_mask = 7);
 
 private:
@@ -385,6 +384,7 @@ private:
     std::shared_ptr<BF16SessionContext> context_;
     torch::Tensor workspace_;
     torch::Tensor backward_workspace_;
+    torch::Tensor owner_dw_scratch_;
     c10::optional<c10::Stream> context_ready_stream_;
     c10::optional<c10::Stream> workspace_stream_;
     c10::optional<c10::Stream> backward_workspace_stream_;

@@ -20,6 +20,12 @@
 
 BF16 训练要求 `api_protocol=17` 和 `balance_protocol=4`。启用表中任一优化或单独设置共享裁剪时，原生扩展还需提供 `bf16_training_options_protocol=1`。请在所有 rank 上安装同一版完整 wheel。在线规划直接读取 Home 权重，执行缓冲区只存放副本。显式启用源输入回放或共享融合的紧凑预载时，先完成准入再恢复副本。单机保持 `x_relay=False`。
 
+### 权重梯度与重计算
+
+`balanced_bf16_mega_moe` 默认以 FP32 计算和归并专家权重梯度。显式传入 `weight_grad_dtype=torch.bfloat16` 可选用 BF16。若只传入 `weight_grad_out`，梯度精度由目标张量决定。路由与共享专家的目标缓冲区必须使用相同精度。前向权重保持 BF16。
+
+普通 `SymmBuffer` 的 `save_dispatched_x` 默认为 `False`，`BalancedBF16Buffer` 默认为 `True`。开启源输入回放后，内部缓冲区不再保存分发后的 X。使用 `gmm1_save_type="none"` 时，满足整行归约条件的普通重算路径可以提前执行 dW2，再以 dX 覆盖已消费的 dO。启用源输入回放或逐专家反向流水后，dO 保留到独立的 dW2 阶段。
+
 ### 共享专家输入和裁剪
 
 使用单独的共享专家输入时，设置 `fuse_shared_and_redispatch=True`，在调用 `bf16_mega_moe` 或 `mega_moe` 时传入 `shared_x`、`shared_l1_weights` 和 `shared_l2_weights`。返回值为路由输出和共享输出。反向回放的是路由输入，两个分支的输入宽度可以不同。共享融合与反向流水或紧凑副本组合时，设置 `redispatch_x=True`、`async_dispatch=False`。
@@ -68,6 +74,8 @@ BF16 训练与推理统一使用交错流水。扩展的 `bf16_forward_schedule`
 - SwiGLU 反向按照行宽和可用空间选择批量。32 个 AIC 上 dW1 和 dW2 分别剩 8 和 4 个尾块时按组分配，其他布局复用通用的尾块调度。
 
 ### UDMA 建链与中转
+
+有副本且使用 UDMA 分发时，均衡缓冲区会预留用于梯度归并的队列。以 32 个 Token QP 为例，共预留 56 个 QP，其中 24 个供权重通信使用。预留队列不会自动开启前向副本权重 UDMA。
 
 默认全量建链，`DEEPEP_MEGAMOE_UDMA_QP_MODE=auto` 和 `dense` 效果相同。在 32 个 Token QP 下可显式选择 `on_demand`（4+8）或 `sparse4w12`（4+12）。`DEEPEP_SHMEM_DENSE_QPS=1` 强制全量建链。以上模式均向 Python 传入 `udma_stages=31`，内部启动参数单独编码队列模式。
 

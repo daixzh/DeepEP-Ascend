@@ -144,7 +144,8 @@ def test_incompatible_options_rejected_before_allocation(monkeypatch, invalid):
 
 
 @pytest.mark.parametrize("bits", range(8))
-def test_source_snapshot_and_replica_lifetime(monkeypatch, bits):
+@pytest.mark.parametrize("fp32_weight_grad", [False, True])
+def test_source_snapshot_and_replica_lifetime(monkeypatch, bits, fp32_weight_grad):
     """Exercise actual autograd with a small CPU double for the device calls."""
     import threading
 
@@ -205,6 +206,7 @@ def test_source_snapshot_and_replica_lifetime(monkeypatch, bits):
         # Tile reduction returns home gradients even when execution uses all physical slots.
         assert args[-3] is mapping and args[-1] == owner.home_experts
         assert kwargs.get("source_replay", False) == replay
+        assert kwargs["fp32_weight_grad"] is fp32_weight_grad
         assert kwargs.get("restore_replicas_in_kernel", False) == (not replay and not pipeline)
         assert torch.all(dispatch == (5 if replay else 6))
         assert torch.equal(u[:1], w1) and torch.equal(v[:1], w2)
@@ -217,7 +219,9 @@ def test_source_snapshot_and_replica_lifetime(monkeypatch, bits):
             owner, True, mapping, w1, w2, direct_home=replay, preload_replicas=replay
         )
         assert execution[0] is scratch[0] and execution[1] is scratch[1]
-        call = balancing._BalancedCall(8, 0.0, "none", True, execution, direct_home=replay, training=options)
+        call = balancing._BalancedCall(
+            8, 0.0, "none", True, execution, direct_home=replay, training=options, fp32_weight_grad=fp32_weight_grad
+        )
         native = SimpleNamespace(forward=forward, backward=backward)
         return autograd.BalancedBF16Function.apply(owner, native, call, ids, mapping, x, p, w1, w2, torch.empty_like(x))
 
@@ -378,6 +382,7 @@ def test_shared_replay_order_and_gradients(monkeypatch, compact, replicas, mask)
         if replicas:
             assert torch.equal(u[-1:], a) and torch.equal(v[-1:], b)
         sx, _, _, _, ds1, ds2, sdy, sdx = kw["shared"]
+        assert ds1.dtype == ds2.dtype == (torch.float32 if kw["fp32_weight_grad"] else torch.bfloat16)
         assert sx.shape == (2, 128) and sx[0, 0] == dispatch[0, 0] + 2
         ds1.fill_(1)
         ds2.fill_(1)
@@ -418,6 +423,7 @@ def test_shared_replay_order_and_gradients(monkeypatch, compact, replicas, mask)
             weight_grad_out=destinations,
         )
         assert out.grad_fn.call.training.source_replay is False
+        assert out.grad_fn.call.fp32_weight_grad is (destinations is None)
         assert out.grad_fn.call.direct_home
         assert out.grad_fn.call.training.compact_replica_weights is compact
         if compact:
@@ -557,9 +563,10 @@ def test_feature_settings_keep_legacy_redispatch(monkeypatch):
             run_path(torch, group, arguments(options + flags), True, {}, (), None)
 
 
-@pytest.mark.parametrize("sparse_lanes", [0, 4])
+@pytest.mark.parametrize("sparse_lanes", [0, 4, 12])
+@pytest.mark.parametrize("udma_qps", [32, 56])
 @pytest.mark.parametrize("use_context", [False, True])
-def test_native_plan_receives_each_buffers_options(monkeypatch, sparse_lanes, use_context):
+def test_native_plan_receives_each_buffers_options(monkeypatch, sparse_lanes, udma_qps, use_context):
     import itertools
 
     bf16 = import_module("deep_ep_experimental.megamoe._bf16")
@@ -570,7 +577,7 @@ def test_native_plan_receives_each_buffers_options(monkeypatch, sparse_lanes, us
     monkeypatch.setattr(bf16, "require_native", lambda _: native)
     context = object() if use_context else None
     stages = balancing.api._encode_udma_stages_with_sparse(31, sparse_lanes)
-    assert stages == (0x4000001F if sparse_lanes else 31)
+    assert stages == {0: 31, 4: 0x4000001F, 12: 0x8000001F}[sparse_lanes]
     b = SimpleNamespace(
         hidden=1536,
         intermediate_hidden=1536,
@@ -586,14 +593,14 @@ def test_native_plan_receives_each_buffers_options(monkeypatch, sparse_lanes, us
         _plan_key=None,
         _udma_stages=31,
         _launch_udma_stages=stages,
-        _udma_qps=32,
+        _udma_qps=udma_qps,
     )
     for index, flags in enumerate(itertools.product((False, True), repeat=3), 1):
         b._training_options = balancing.api._TrainingOptions(*flags)
         for _ in range(2):
             bf16.prepare_plan(b, 8, 0.0, "none")
         assert constructor.call_count == index
-        expected = dict(udma_stages=stages, udma_qps=32, **b._training_options.native_kwargs())
+        expected = dict(udma_stages=stages, udma_qps=udma_qps, **b._training_options.native_kwargs())
         if context is not None:
             expected["context"] = context
         assert constructor.call_args.kwargs == expected
